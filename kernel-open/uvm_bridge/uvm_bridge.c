@@ -741,6 +741,12 @@ NV_STATUS nvUvmInterfaceGetP2PCaps(uvmGpuDeviceHandle device1,
 				   uvmGpuDeviceHandle device2,
 				   UvmGpuP2PCapsParams *p2pCapsParams)
 {
+#ifdef NV_RS_UVM_R595
+	/* Rust writes the R580 prefix. The new atomics capability is not established. */
+	if (!p2pCapsParams)
+		return NV_ERR_INVALID_ARGUMENT;
+	memset(p2pCapsParams, 0, sizeof(*p2pCapsParams));
+#endif
 	return nv_rs_uvm_iface_get_p2p_caps(h2u(device1), h2u(device2), p2pCapsParams);
 }
 EXPORT_SYMBOL(nvUvmInterfaceGetP2PCaps);
@@ -970,6 +976,12 @@ EXPORT_SYMBOL(nvUvmInterfaceQueryCaps);
 
 NV_STATUS nvUvmInterfaceQueryCopyEnginesCaps(uvmGpuDeviceHandle device, UvmGpuCopyEnginesCaps *caps)
 {
+#ifdef NV_RS_UVM_R595
+	/* Same element stride as R580; the new scrub bit is unsupported. */
+	if (!caps)
+		return NV_ERR_INVALID_ARGUMENT;
+	memset(caps, 0, sizeof(*caps));
+#endif
 	return nv_rs_uvm_iface_query_copy_engines_caps(h2u(device), caps);
 }
 EXPORT_SYMBOL(nvUvmInterfaceQueryCopyEnginesCaps);
@@ -1402,6 +1414,12 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 
 	if (!retainedChannel || !channelInstanceInfo)
 		return NV_ERR_INVALID_ARGUMENT;
+#ifdef NV_RS_UVM_R595
+	/* R595 requires a live doorbell address and token. Do not fabricate either. */
+	*retainedChannel = NULL;
+	memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
+	return NV_ERR_NOT_SUPPORTED;
+#endif
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
 					    &engine_type, &ctx_vram, &ctx_size, uuid);

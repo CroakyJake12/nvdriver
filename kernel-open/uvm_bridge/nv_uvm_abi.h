@@ -172,6 +172,11 @@ typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2mProtected;
 	volatile NvU64 numFreePages64kProtected;
 	volatile NvU64 numFreePages2mProtected;
+#ifdef NV_RS_UVM_R595
+	volatile NvU64 numPages2mLocalizable[2];
+	volatile NvU64 numFreePages64kLocalizable[2];
+	volatile NvU64 numFreePages2mLocalizable[2];
+#endif
 } UvmPmaStatistics;
 
 typedef enum {
@@ -235,7 +240,12 @@ typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU32 channelEngineType;
 	NvU32 clearFaultedToken;
 	volatile NvU32 *pChramChannelRegister;
+#ifdef NV_RS_UVM_R595
+	volatile NvU32 *workSubmissionOffset;
+	NvU32 workSubmissionToken;
+#else
 	volatile NvU32 *pRunlistPRIBaseRegister;
+#endif
 	NvU32 smcEngineId;
 	NvU32 smcEngineVeIdOffset;
 } UvmGpuChannelInstanceInfo;
@@ -297,6 +307,9 @@ typedef struct {
 	NvBool nvlinkP2p:1;
 	NvBool p2p:1;
 	NvBool secure:1;
+#ifdef NV_RS_UVM_R595
+	NvBool scrub:1;
+#endif
 	NvU32 cePceMask;
 } UvmGpuCopyEngineCaps;
 
@@ -374,6 +387,9 @@ typedef struct UvmGpuP2PCapsParams_tag {
 	NvU32 totalLinkLineRateMBps;
 	NvU64 bar1DmaAddress[2];
 	NvU64 bar1DmaSize[2];
+#ifdef NV_RS_UVM_R595
+	NvBool bar1PcieAtomics[2];
+#endif
 } UvmGpuP2PCapsParams;
 
 typedef struct UvmPlatformInfo_tag {

@@ -4,3 +4,8 @@
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
 obj-m += nvidia_rs_uvm_bridge.o
 nvidia_rs_uvm_bridge-y := uvm_bridge.o
+
+# Explicit opt-in; preserve the R580 ABI by default.
+ifeq ($(NV_RS_UVM_R595),1)
+ccflags-y += -DNV_RS_UVM_R595
+endif
