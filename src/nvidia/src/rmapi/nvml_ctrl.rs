@@ -1354,6 +1354,26 @@ pub fn thermal_channel_status(temp_celsius: i32, params: &mut [u8]) -> NvStatus 
     status::OK
 }
 
+/// GV100 legacy RM fallback: the live sample is core-only. Never label it as HBM.
+/// Retain the request mask, but mark only independently available GPU channels valid.
+#[inline(never)]
+pub fn thermal_channel_status_gv100(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 1832 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let requested = get(params, 4);
+    let gpu_mask = requested & 0x3;
+    zero_slice(params);
+    put(params, 4, requested);
+    if gpu_mask == 0 || temp_celsius <= 0 {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 4, gpu_mask);
+    let rc = thermal_channel_status(temp_celsius, params);
+    put(params, 4, requested);
+    rc
+}
+
 /// 0x2080a080 `_nv058498rm` (`NV2080_CTRL_CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS`,
 /// 52 bytes): GV100 supported mask with zero active throttle reasons.
 #[inline(never)]

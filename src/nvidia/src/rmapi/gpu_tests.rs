@@ -11632,9 +11632,9 @@ fn gp100_part_number_takes_the_chip_sku_from_the_vbios() {
 /// GP100: stock 580.178.04 shows "GPU Max Operating Temp", "Memory Max Operating Temp" and
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
-/// only. GV100 keeps its tables and its memory channel.
+/// only. GV100 keeps its policy tables but hides the unsampled memory channel.
 #[test]
-fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
+fn gp100_thermal_has_no_policy_and_gv100_hides_unsampled_memory_channel() {
     let mut p100 = Gp100Subdevice::new();
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
     for (cmd, size) in [(0x2080_852a, 1784), (0x2080_852c, 1440)] {
@@ -11651,8 +11651,16 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert!(params[0x500..0x528].iter().all(|&b| b == 0));
     let mut params = std::vec![0u8; 1456];
     assert_eq!(v100.control(0x2080_853a, &mut params), status::OK.0);
-    assert_eq!(word(&params, 0x004), 0x1000_0003);
-    assert_eq!(params[0x027], 0x1c);
+    assert_eq!(word(&params, 0x004), 0x3);
+    assert_eq!(params[0x027], 0xff);
+    assert!(params[0x500..0x528].iter().all(|&b| b == 0));
+    v100.facts().temp_celsius = 31;
+    let mut params = std::vec![0u8; 1832];
+    params[4..8].copy_from_slice(&(1u32 << 28).to_le_bytes());
+    assert_eq!(
+        v100.control(0x2080_853b, &mut params),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 mod pr10_tests {
@@ -18923,4 +18931,47 @@ mod pr10_tests {
             eng.sysmem_maps
         );
     }
+}
+
+#[test]
+fn gv100_legacy_thermal_does_not_report_core_as_hbm() {
+    use crate::rmapi::nvml_ctrl;
+
+    let mut params = [0xffu8; 1832];
+    let hbm = 1u32 << 28;
+    params[4..8].copy_from_slice(&hbm.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_channel_status_gv100(31, &mut params),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(&params[0x648..0x650], &[0; 8]);
+
+    let mixed = hbm | 3;
+    params[4..8].copy_from_slice(&mixed.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_channel_status_gv100(31, &mut params),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(params[4..8].try_into().unwrap()), mixed);
+    assert_eq!(
+        u32::from_le_bytes(params[0x28..0x2c].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_le_bytes(params[0x2c..0x30].try_into().unwrap()),
+        31 << 8
+    );
+    assert_eq!(&params[0x648..0x650], &[0; 8]);
+
+    params[4..8].copy_from_slice(&mixed.to_le_bytes());
+    assert_eq!(
+        nvml_ctrl::thermal_channel_status_gv100(0, &mut params),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(&params[0x28..0x30], &[0; 8]);
+    assert_eq!(&params[0x648..0x650], &[0; 8]);
+    assert_eq!(
+        nvml_ctrl::thermal_channel_status_gv100(31, &mut [0; 10]),
+        status::INVALID_PARAM_STRUCT
+    );
 }

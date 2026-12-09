@@ -10693,8 +10693,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_INFO | CMD_THERMAL_POLICY_GET_CONTROL if gpu.is_gp100() => {
                 status::NOT_SUPPORTED
             }
-            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
+            // The GV100 fallback has no independently sampled HBM temperature either.
+            CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
+            }
+            CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu.temp_celsius, params)
             }
             CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
             CMD_THERMAL_POLICY_GET_CONTROL => {
