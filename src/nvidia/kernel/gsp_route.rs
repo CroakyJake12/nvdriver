@@ -7165,6 +7165,25 @@ pub(crate) fn ga10x_retain_into(
     true
 }
 
+/// The genuine GSP-RM work-submission token of a GA10x-family channel, for the
+/// R595 retained-channel doorbell. `None` unless `object` is a GSP channel of
+/// exactly GPU `expect_gpu` (the VA space's GPU, checked by the caller) with a
+/// valid runlist. Computing the token also publishes it in the channel's error
+/// notifier, as stock's `GET_WORK_SUBMIT_TOKEN` control does during retain.
+#[inline(never)]
+pub(crate) fn ga10x_work_submit_token(
+    client: u32,
+    object: u32,
+    expect_gpu: u32,
+) -> Option<u32> {
+    let m = find(client, object)?;
+    if !is_gsp_channel_class(m.class) || m.gpu != expect_gpu {
+        return None;
+    }
+    let g = ga10x::get(m.gpu)?;
+    objs::work_submit_token(g, client, object)
+}
+
 /// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM. `None`:
 /// not a GA10x channel.
 #[inline(never)]

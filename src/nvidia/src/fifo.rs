@@ -242,6 +242,57 @@ pub fn gv100_submit_token(channel: u32) -> Result<u32, Error> {
         Err(Error::Argument)
     }
 }
+
+/// BAR0 offset of the single usermode doorbell register on a GV100 (legacy RM):
+/// the `0x810000` usermode window (`kfifoGetUsermodeMapInfo_GV100`) + `0x90`.
+/// This is the register libcuda and the kernel UVM push path write the submit
+/// token to; it is a real MMIO register, never a software stand-in.
+pub const GV100_USERMODE_DOORBELL_OFFSET: u32 = 0x81_0090;
+
+/// BAR0 offset of the usermode doorbell register on a GSP-RM GPU (Turing
+/// through Blackwell): `0xbb0000` (`NV_VIRTUAL_FUNCTION` + `0x30000`) + `0x90`,
+/// matching stock's `deviceMapping + gpuDoorbellBase + 0x30090` retained-channel
+/// computation (595.99.02 `nvGpuOpsRetainChannel`, Ampere-and-later branch).
+pub const GSP_RM_USERMODE_DOORBELL_OFFSET: u32 = 0xbb_0090;
+
+/// Which hardware doorbell a retained channel's work submission rings.
+/// Determined by the GPU that owns the channel, verified by the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetainDoorbellKind {
+    /// Legacy-RM GV100: token == channel id, doorbell at [`GV100_USERMODE_DOORBELL_OFFSET`].
+    VoltaLegacy,
+    /// GSP-RM Turing–Blackwell: token == runlist<<16 | chid (&0xfff), plus the
+    /// GB20x RUNLIST_DOORBELL bit 30 on Blackwell2; doorbell at
+    /// [`GSP_RM_USERMODE_DOORBELL_OFFSET`].
+    GspRm { blackwell2: bool },
+}
+
+/// The genuine `(doorbell BAR0 offset, work-submission token)` for a retained
+/// channel, or `None` when this architecture/channel has no established
+/// doorbell encoding (Maxwell/Pascal have no `0x810090`-class doorbell, and a
+/// channel id outside the hardware field cannot be encoded honestly).
+/// Callers must fail closed on `None` instead of inventing an address or token.
+pub fn retain_doorbell(
+    kind: RetainDoorbellKind,
+    channel_id: u32,
+    runlist_id: u32,
+) -> Option<(u32, u32)> {
+    match kind {
+        RetainDoorbellKind::VoltaLegacy => {
+            let token = gv100_submit_token(channel_id).ok()?;
+            Some((GV100_USERMODE_DOORBELL_OFFSET, token))
+        }
+        RetainDoorbellKind::GspRm { blackwell2 } => {
+            // RUNLIST_ID occupies token bits [22:16]; a wider value would
+            // silently corrupt adjacent fields, so refuse it.
+            if runlist_id > 0x7f || channel_id > 0xfff {
+                return None;
+            }
+            let token = u32::from(blackwell2) << 30 | runlist_id << 16 | (channel_id & 0xfff);
+            Some((GSP_RM_USERMODE_DOORBELL_OFFSET, token))
+        }
+    }
+}
 pub const USERD_BYTES: usize = 512;
 pub const USERD_GP_GET: u64 = 0x88;
 pub const USERD_GP_PUT: u64 = 0x8c;
@@ -395,6 +446,41 @@ mod tests {
         assert_eq!(
             runlist_command(0, Aperture::SystemCoherent, 16, 2),
             Err(Error::Argument)
+        );
+    }
+    #[test]
+    fn retain_doorbell_is_genuine_per_architecture_and_fails_closed_out_of_range() {
+        // GV100 (legacy RM): real BAR0 doorbell register, token == chid.
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::VoltaLegacy, 7, 0),
+            Some((0x81_0090, 7))
+        );
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::VoltaLegacy, 4095, 3),
+            Some((0x81_0090, 4095))
+        );
+        // A chid the hardware field cannot encode has no honest token.
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::VoltaLegacy, 4096, 0),
+            None
+        );
+        // GSP-RM (Turing..Blackwell): runlist<<16 | chid at the 0xbb0090 doorbell.
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::GspRm { blackwell2: false }, 0x123, 5),
+            Some((0xbb_0090, 5 << 16 | 0x123))
+        );
+        // GB20x adds RUNLIST_DOORBELL bit 30 (kfifoGenerateWorkSubmitTokenHal_GB202).
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::GspRm { blackwell2: true }, 0xfff, 0x7f),
+            Some((0xbb_0090, 1 << 30 | 0x7f << 16 | 0xfff))
+        );
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::GspRm { blackwell2: false }, 0x1000, 0),
+            None
+        );
+        assert_eq!(
+            retain_doorbell(RetainDoorbellKind::GspRm { blackwell2: false }, 0, 0x80),
+            None
         );
     }
 }

@@ -64,7 +64,7 @@ extern u32 nv_rs_uvm_iface_dup_memory(u64 device, u32 user_client, u32 user_memo
 extern u32 nv_rs_uvm_iface_free_duped_handle(u64 device, u32 duped_handle);
 extern u32 nv_rs_uvm_iface_memory_cpu_map(u64 va_space, u64 gpu_va, u64 length, u64 *cpu_ptr_out);
 extern u32 nv_rs_uvm_iface_memory_cpu_unmap(u64 va_space, u64 cpu_ptr);
-extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out);
+extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_vaddr_out, u32 *doorbell_offset_out, u32 *work_token_out);
 extern u32 nv_rs_uvm_iface_bind_channel_resources(u64 retained_channel, const u32 *resource_ids, const u64 *resource_vas, u32 count);
 extern u32 nv_rs_uvm_iface_stop_channel(u64 retained_channel, bool immediate);
 extern u32 nv_rs_uvm_iface_release_channel(u64 retained_channel);
@@ -1408,21 +1408,40 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 				      UvmGpuChannelInstanceInfo *channelInstanceInfo)
 {
 	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0;
+	u64 bar0_vaddr = 0;
 	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1;
+	u32 doorbell_offset = 0, work_token = 0;
 	u8 uuid[16] = { 0 };
 	NV_STATUS st;
 
 	if (!retainedChannel || !channelInstanceInfo)
 		return NV_ERR_INVALID_ARGUMENT;
-#ifdef NV_RS_UVM_R595
-	/* R595 requires a live doorbell address and token. Do not fabricate either. */
-	*retainedChannel = NULL;
-	memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
-	return NV_ERR_NOT_SUPPORTED;
-#endif
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
-					    &engine_type, &ctx_vram, &ctx_size, uuid);
+					    &engine_type, &ctx_vram, &ctx_size, uuid,
+					    &bar0_vaddr, &doorbell_offset, &work_token);
+#ifdef NV_RS_UVM_R595
+	/*
+	 * R595 UVM writes workSubmissionToken to *workSubmissionOffset to ring
+	 * the channel doorbell, so both must be the retained channel's genuine
+	 * hardware values for the VA space's GPU (stock 595.99.02
+	 * nvGpuOpsRetainChannel: BAR0 device mapping + architecture doorbell
+	 * offset, token from GET_WORK_SUBMIT_TOKEN). The Rust side establishes
+	 * them only when the channel belongs to that GPU and the architecture
+	 * encoding is known (GV100 legacy / GSP-RM Turing-Blackwell). When they
+	 * are unavailable, release the retained slot and fail closed: never
+	 * hand UVM a fabricated or dummy doorbell pointer.
+	 */
+	if (st == NV_OK && (bar0_vaddr == 0 || doorbell_offset == 0 ||
+			    bar0_vaddr + doorbell_offset < bar0_vaddr)) {
+		(void)nv_rs_uvm_iface_release_channel(h);
+		*retainedChannel = NULL;
+		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
+		UVM_TRACE("RetainChannel(vas=0x%llx, cli=0x%x, ch=0x%x) -> NV_ERR_NOT_SUPPORTED (no genuine doorbell for this GPU/channel)",
+			  h2u(vaSpace), hClient, hChannel);
+		return NV_ERR_NOT_SUPPORTED;
+	}
+#endif
 	if (st == NV_OK) {
 		*retainedChannel = u2h(h);
 		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
@@ -1436,6 +1455,15 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 		channelInstanceInfo->tsgId = tsg_id;
 		channelInstanceInfo->tsgMaxSubctxCount = 64;
 		channelInstanceInfo->channelEngineType = engine_type;
+#ifdef NV_RS_UVM_R595
+		channelInstanceInfo->workSubmissionOffset =
+			(volatile NvU32 *)((u8 *)(uintptr_t)bar0_vaddr + doorbell_offset);
+		channelInstanceInfo->workSubmissionToken = work_token;
+		/* Learn this GPU's BAR0 for later fault-info/channel paths. */
+		bridge_gpu_set_bar0(
+			bridge_handle_map_get(g_bridge_vas, NV_RS_BRIDGE_MAX_VAS, h2u(vaSpace)),
+			bar0_vaddr);
+#endif
 		if (ctx_vram != 0 && ctx_size != 0) {
 			UvmGpuChannelResourceInfo *r = &channelInstanceInfo->resourceInfo[0];
 

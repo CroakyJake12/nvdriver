@@ -1687,6 +1687,52 @@ pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_
     }
 }
 
+/// Genuine `(BAR0 doorbell offset, work-submission token)` for a channel a
+/// VA space on GPU `vas_gpu` is retaining (R595 `UvmGpuChannelInstanceInfo`).
+/// `None` whenever the hardware-backed values are not established for this
+/// channel/GPU pair: the caller must fail closed rather than fabricate a
+/// doorbell address or token. GPU identity is checked both ways: the
+/// channel's owning GPU must be the VA space's GPU.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retain_doorbell_info(
+    client: u32,
+    handle: u32,
+    vas_gpu: u32,
+) -> Option<(u32, u32)> {
+    unsafe {
+        // GSP-RM GPUs (Turing..Blackwell): the token encoding and its error
+        // notifier publication are the GA10x object's (stock's retain calls
+        // the same GET_WORK_SUBMIT_TOKEN control).
+        if let Some(token) = crate::gsp_route::ga10x_work_submit_token(client, handle, vas_gpu)
+        {
+            return Some((
+                nv_rs_core::fifo::GSP_RM_USERMODE_DOORBELL_OFFSET,
+                token,
+            ));
+        }
+        // Legacy RM: only GV100 has the 0x810090 usermode doorbell (Maxwell/
+        // Pascal have none; GV11B is not this leaf). The channel must belong
+        // to the VA space's GPU, and its id must fit the hardware token.
+        if channel_gpu_id(client, handle).ok()? != vas_gpu {
+            return None;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let arch = (&*ptr).gpus.facts(vas_gpu).map_or(0, |f| f.arch()[0]);
+        if arch != 0x140 {
+            return None;
+        }
+        let (_, _, chid, _, _, _) = lookup_channel(client, handle).ok()?;
+        nv_rs_core::fifo::retain_doorbell(
+            nv_rs_core::fifo::RetainDoorbellKind::VoltaLegacy,
+            chid,
+            0,
+        )
+    }
+}
+
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
 /// buffers (`0x210`/`0x214` in the instance block) when the GPU's `LiveEngine` is active.
 /// Returns `(status, gpu_id)`.

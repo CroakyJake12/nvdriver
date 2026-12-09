@@ -1177,6 +1177,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     ctx_vram_out: *mut u64,
     ctx_size_out: *mut u64,
     uuid_out: *mut u8,
+    bar0_vaddr_out: *mut u64,
+    doorbell_offset_out: *mut u32,
+    work_token_out: *mut u32,
 ) -> u32 {
     unsafe {
         if retained_out.is_null() {
@@ -1232,6 +1235,49 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                         .unwrap_or([0u8; 16]);
                     for (i, &b) in uuid.iter().enumerate() {
                         *uuid_out.add(i) = b;
+                    }
+                }
+                // R595 doorbell inputs: the VA space GPU's own BAR0 mapping
+                // and the retained channel's genuine (doorbell offset, token)
+                // for that same GPU. Zero/unavailable stays zero: the bridge
+                // fails the R595 retain closed on it, and the R580 path
+                // ignores these outputs entirely.
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let (bar0, doorbell) =
+                        iface
+                            .vas_hw_info(va_space)
+                            .map_or((0u64, None), |(gid, bar0, _, _)| {
+                                (
+                                    bar0 as u64,
+                                    crate::rmapi_node::retain_doorbell_info(
+                                        user_client,
+                                        user_channel,
+                                        gid,
+                                    ),
+                                )
+                            });
+                    if !bar0_vaddr_out.is_null() {
+                        *bar0_vaddr_out = bar0;
+                    }
+                    let (offset, token) = doorbell.unwrap_or((0, 0));
+                    if !doorbell_offset_out.is_null() {
+                        *doorbell_offset_out = offset;
+                    }
+                    if !work_token_out.is_null() {
+                        *work_token_out = token;
+                    }
+                }
+                #[cfg(nv_rs_edu_guest)]
+                {
+                    if !bar0_vaddr_out.is_null() {
+                        *bar0_vaddr_out = 0;
+                    }
+                    if !doorbell_offset_out.is_null() {
+                        *doorbell_offset_out = 0;
+                    }
+                    if !work_token_out.is_null() {
+                        *work_token_out = 0;
                     }
                 }
                 NvStatus::OK.0
