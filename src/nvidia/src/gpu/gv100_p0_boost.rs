@@ -7,7 +7,9 @@
 //!
 //! Includes a 1 Hz on-die thermal guard (`NV_THERM_TEMPENC_TEMP_FIXED_POINT` `0x20400`)
 //! with hysteresis that smoothly steps GPC clock & voltage down at `>= 75 C` (`1380 MHz`)
-//! and `>= 81 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
+//! and `>= 80 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
+//! An invalid sensor sample (bus error, zero, or implausible reading) fails
+//! closed into the Hot tier instead of keeping the boost clocks.
 use crate::gpu::registers::RegisterIo;
 
 /// `NV_PMC_BOOT_0` chip-ID canary (`0x000000`).
@@ -67,9 +69,11 @@ pub const V100_BOOT_VID_DUTY: u32 = 0x43; // 67
 pub const V100_BOOT_RAIL_UV: u32 = 718_750;
 
 /// Thermal guard thresholds (deg C) with 4-5 C hysteresis (V100 TjMax throttle = 83 C).
+/// 75 C is the initial-qualification warning tier; 80 C is its absolute ceiling
+/// (stock HW thermal slowdown/shutdown at 87/90 C stay untouched).
 pub const TEMP_WARM_ENTER_C: u32 = 75;
 pub const TEMP_WARM_EXIT_C: u32 = 71;
-pub const TEMP_HOT_ENTER_C: u32 = 81;
+pub const TEMP_HOT_ENTER_C: u32 = 80;
 pub const TEMP_HOT_EXIT_C: u32 = 76;
 
 const RAMP_STEP_NDIV: u16 = 16;
@@ -811,36 +815,42 @@ pub fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
     let raw = rd(regs, THERM_TEMP_C);
-    if is_bus_error(raw) {
-        return None;
-    }
-    let temp_c = raw & 0x1ff;
-    let next_tier = match state.tier {
-        ThermalTier::Full => {
-            if temp_c >= TEMP_HOT_ENTER_C {
-                ThermalTier::Hot
-            } else if temp_c >= TEMP_WARM_ENTER_C {
-                ThermalTier::Warm
-            } else {
-                ThermalTier::Full
+    // Fail closed: a bus-error word, a zero sample, or an implausible reading
+    // is not evidence the die is cold. Force the Hot tier (same validity rule
+    // as `NvTemp::from_control_sensors`: 0 and >125 C are not readings).
+    let sample_c = raw & 0x1ff;
+    let sensor_valid = !is_bus_error(raw) && sample_c != 0 && sample_c <= 125;
+    let temp_c = if sensor_valid { sample_c } else { 0 };
+    let next_tier = if !sensor_valid {
+        ThermalTier::Hot
+    } else {
+        match state.tier {
+            ThermalTier::Full => {
+                if temp_c >= TEMP_HOT_ENTER_C {
+                    ThermalTier::Hot
+                } else if temp_c >= TEMP_WARM_ENTER_C {
+                    ThermalTier::Warm
+                } else {
+                    ThermalTier::Full
+                }
             }
-        }
-        ThermalTier::Warm => {
-            if temp_c >= TEMP_HOT_ENTER_C {
-                ThermalTier::Hot
-            } else if temp_c <= TEMP_WARM_EXIT_C {
-                ThermalTier::Full
-            } else {
-                ThermalTier::Warm
+            ThermalTier::Warm => {
+                if temp_c >= TEMP_HOT_ENTER_C {
+                    ThermalTier::Hot
+                } else if temp_c <= TEMP_WARM_EXIT_C {
+                    ThermalTier::Full
+                } else {
+                    ThermalTier::Warm
+                }
             }
-        }
-        ThermalTier::Hot => {
-            if temp_c <= TEMP_WARM_EXIT_C {
-                ThermalTier::Full
-            } else if temp_c <= TEMP_HOT_EXIT_C {
-                ThermalTier::Warm
-            } else {
-                ThermalTier::Hot
+            ThermalTier::Hot => {
+                if temp_c <= TEMP_WARM_EXIT_C {
+                    ThermalTier::Full
+                } else if temp_c <= TEMP_HOT_EXIT_C {
+                    ThermalTier::Warm
+                } else {
+                    ThermalTier::Hot
+                }
             }
         }
     };
@@ -1435,11 +1445,11 @@ mod tests {
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             180
         );
-        // Hot (82 C): step down to 1200 MHz
-        gpu.regs.insert(THERM_TEMP_C, 82);
+        // Hot (80 C, the qualification ceiling): step down to 1200 MHz
+        gpu.regs.insert(THERM_TEMP_C, 80);
         assert_eq!(
             thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}),
-            Some((82, 1_200_000))
+            Some((80, 1_200_000))
         );
         assert_eq!(
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
@@ -1466,6 +1476,40 @@ mod tests {
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             74
         );
+    }
+
+    #[test]
+    fn thermal_guard_fails_closed_on_invalid_sensor() {
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let P0BoostStatus::Boosted { mut saved, .. } =
+            boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {})
+        else {
+            panic!("expected boost");
+        };
+        // A zero sample is not a cold die: force the Hot tier.
+        gpu.regs.insert(THERM_TEMP_C, 0);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}),
+            Some((0, ndiv_to_khz(HOT_GPC_NDIV)))
+        );
+        assert_eq!(saved.tier, ThermalTier::Hot);
+        assert_eq!(
+            (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
+            u32::from(HOT_GPC_NDIV)
+        );
+        // Repeated invalid samples stay Hot without further transitions.
+        assert_eq!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}), None);
+        // A bus-error word is likewise invalid, never evidence of 0 C.
+        gpu.regs.insert(THERM_TEMP_C, 0xbadf_5040);
+        assert_eq!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}), None);
+        assert_eq!(saved.tier, ThermalTier::Hot);
+        // A valid cool sample recovers through the normal hysteresis.
+        gpu.regs.insert(THERM_TEMP_C, 65);
+        assert_eq!(
+            thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}),
+            Some((65, ndiv_to_khz(DEFAULT_P0_GPC_NDIV)))
+        );
+        assert_eq!(saved.tier, ThermalTier::Full);
     }
 
     #[test]
